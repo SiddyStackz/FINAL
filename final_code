@@ -1,0 +1,492 @@
+
+# Next-Day Weather Prediction Using Deep Learning
+# Category: Sequential and Time Series Modeling
+# Dataset: weather_prediction_dataset.csv
+# Models: MLP Baseline, LSTM, Transformer Encoder
+
+import random
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import (
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    roc_auc_score,
+    confusion_matrix,
+    classification_report,
+    ConfusionMatrixDisplay
+)
+
+import torch
+import torch.nn as nn
+from torch.utils.data import TensorDataset, DataLoader
+
+
+def seed_everything(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+seed_everything(42)
+device = "cuda" if torch.cuda.is_available() else "cpu"
+print("Using device:", device)
+
+
+# 1. Load Dataset
+
+
+DATA_PATH = "weather_prediction_dataset.csv"
+df = pd.read_csv(DATA_PATH)
+
+print("Dataset shape:", df.shape)
+display(df.head())
+print(df.columns.tolist())
+
+
+# 2. Date Processing and Target Variable
+
+
+if "DATE" not in df.columns:
+    raise ValueError("Dataset must include a DATE column.")
+
+df["DATE"] = pd.to_datetime(df["DATE"].astype(str), format="%Y%m%d", errors="coerce")
+df = df.dropna(subset=["DATE"]).sort_values("DATE").reset_index(drop=True)
+
+TARGET_CITY = "BASEL"
+TARGET_PRECIP_COL = f"{TARGET_CITY}_precipitation"
+
+if TARGET_PRECIP_COL not in df.columns:
+    possible_precip_cols = [c for c in df.columns if "precipitation" in c.lower()]
+    print("Available precipitation columns:", possible_precip_cols)
+    raise ValueError(f"{TARGET_PRECIP_COL} not found. Change TARGET_CITY.")
+
+# Predict whether precipitation occurs tomorrow.
+df["rain_tomorrow"] = (df[TARGET_PRECIP_COL].shift(-1) > 0).astype(int)
+df = df.iloc[:-1].copy()
+
+print("Date range:", df["DATE"].min(), "to", df["DATE"].max())
+print("Target distribution:")
+print(df["rain_tomorrow"].value_counts())
+print(df["rain_tomorrow"].value_counts(normalize=True))
+
+
+# 3. Feature Engineering
+
+
+df["dayofyear"] = df["DATE"].dt.dayofyear
+
+if "MONTH" not in df.columns:
+    df["MONTH"] = df["DATE"].dt.month
+
+df["month_sin"] = np.sin(2 * np.pi * df["MONTH"] / 12)
+df["month_cos"] = np.cos(2 * np.pi * df["MONTH"] / 12)
+df["doy_sin"] = np.sin(2 * np.pi * df["dayofyear"] / 365.25)
+df["doy_cos"] = np.cos(2 * np.pi * df["dayofyear"] / 365.25)
+
+feature_cols = [c for c in df.columns if c not in ["DATE", "rain_tomorrow"]]
+feature_cols = [c for c in feature_cols if pd.api.types.is_numeric_dtype(df[c])]
+
+# Handle missing values.
+df[feature_cols] = df[feature_cols].ffill().bfill()
+df[feature_cols] = df[feature_cols].fillna(df[feature_cols].median(numeric_only=True))
+
+X_raw = df[feature_cols].astype(float).values
+y_raw = df["rain_tomorrow"].values.astype(np.float32)
+dates_raw = df["DATE"].values
+
+print("Number of features:", len(feature_cols))
+print("Missing values remaining:", np.isnan(X_raw).sum())
+
+
+# 4. Create Time-Window Sequences
+
+
+SEQ_LEN = 14
+
+
+def make_sequences(X, y, dates, seq_len):
+    X_seq, y_seq, date_seq = [], [], []
+
+    for i in range(seq_len - 1, len(X)):
+        X_seq.append(X[i - seq_len + 1 : i + 1])
+        y_seq.append(y[i])
+        date_seq.append(dates[i])
+
+    return (
+        np.array(X_seq, dtype=np.float32),
+        np.array(y_seq, dtype=np.float32),
+        np.array(date_seq)
+    )
+
+
+X_seq, y_seq, sequence_dates = make_sequences(X_raw, y_raw, dates_raw, SEQ_LEN)
+
+print("Sequence shape:", X_seq.shape)
+print("Target shape:", y_seq.shape)
+
+# 5. Chronological Train/Validation/Test Split
+
+
+n = len(X_seq)
+train_end = int(n * 0.70)
+val_end = int(n * 0.85)
+
+X_train, y_train = X_seq[:train_end], y_seq[:train_end]
+X_val, y_val = X_seq[train_end:val_end], y_seq[train_end:val_end]
+X_test, y_test = X_seq[val_end:], y_seq[val_end:]
+
+dates_train = sequence_dates[:train_end]
+dates_val = sequence_dates[train_end:val_end]
+dates_test = sequence_dates[val_end:]
+
+print("Train shape:", X_train.shape, y_train.shape)
+print("Validation shape:", X_val.shape, y_val.shape)
+print("Test shape:", X_test.shape, y_test.shape)
+print("Train date range:", dates_train[0], "to", dates_train[-1])
+print("Validation date range:", dates_val[0], "to", dates_val[-1])
+print("Test date range:", dates_test[0], "to", dates_test[-1])
+
+# 6. Scale Features
+
+
+scaler = StandardScaler()
+num_features = X_train.shape[-1]
+scaler.fit(X_train.reshape(-1, num_features))
+
+
+def scale_3d(X, fitted_scaler):
+    original_shape = X.shape
+    X_2d = X.reshape(-1, original_shape[-1])
+    X_scaled = fitted_scaler.transform(X_2d)
+    return X_scaled.reshape(original_shape).astype(np.float32)
+
+
+X_train = scale_3d(X_train, scaler)
+X_val = scale_3d(X_val, scaler)
+X_test = scale_3d(X_test, scaler)
+
+# 7. DataLoaders
+
+BATCH_SIZE = 64
+
+train_ds = TensorDataset(torch.from_numpy(X_train), torch.from_numpy(y_train))
+val_ds = TensorDataset(torch.from_numpy(X_val), torch.from_numpy(y_val))
+test_ds = TensorDataset(torch.from_numpy(X_test), torch.from_numpy(y_test))
+
+train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True)
+val_loader = DataLoader(val_ds, batch_size=BATCH_SIZE, shuffle=False)
+test_loader = DataLoader(test_ds, batch_size=BATCH_SIZE, shuffle=False)
+
+# 8. Models
+
+class MLPBaseline(nn.Module):
+    def __init__(self, seq_len, input_dim):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(seq_len * input_dim, 256),
+            nn.ReLU(),
+            nn.BatchNorm1d(256),
+            nn.Dropout(0.30),
+            nn.Linear(256, 128),
+            nn.ReLU(),
+            nn.BatchNorm1d(128),
+            nn.Dropout(0.30),
+            nn.Linear(128, 1)
+        )
+
+    def forward(self, x):
+        return self.net(x).squeeze(1)
+
+
+class LSTMClassifier(nn.Module):
+    def __init__(self, input_dim, hidden_dim=96, num_layers=2, dropout=0.30):
+        super().__init__()
+        self.lstm = nn.LSTM(
+            input_size=input_dim,
+            hidden_size=hidden_dim,
+            num_layers=num_layers,
+            batch_first=True,
+            dropout=dropout
+        )
+        self.classifier = nn.Sequential(
+            nn.Linear(hidden_dim, 64),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(64, 1)
+        )
+
+    def forward(self, x):
+        lstm_out, _ = self.lstm(x)
+        last_hidden = lstm_out[:, -1, :]
+        return self.classifier(last_hidden).squeeze(1)
+
+
+class TransformerClassifier(nn.Module):
+    def __init__(self, input_dim, seq_len, d_model=64, nhead=4, num_layers=2, dim_feedforward=128, dropout=0.20):
+        super().__init__()
+        self.input_projection = nn.Linear(input_dim, d_model)
+        self.positional_embedding = nn.Parameter(torch.randn(1, seq_len, d_model))
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            batch_first=True
+        )
+        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+
+        self.classifier = nn.Sequential(
+            nn.LayerNorm(d_model),
+            nn.Linear(d_model, 64),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(64, 1)
+        )
+
+    def forward(self, x):
+        x = self.input_projection(x)
+        x = x + self.positional_embedding
+        x = self.transformer(x)
+        last_token = x[:, -1, :]
+        return self.classifier(last_token).squeeze(1)
+
+# 9. Training/Evaluation Helpers
+
+
+def get_pos_weight(y):
+    positives = y.sum()
+    negatives = len(y) - positives
+    if positives == 0:
+        return torch.tensor([1.0], dtype=torch.float32)
+    return torch.tensor([negatives / positives], dtype=torch.float32)
+
+
+pos_weight = get_pos_weight(y_train).to(device)
+criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+print("Positive class weight:", pos_weight.item())
+
+
+def predict_proba(model, loader):
+    model.eval()
+    all_probs, all_labels = [], []
+
+    with torch.no_grad():
+        for X_batch, y_batch in loader:
+            X_batch = X_batch.to(device)
+            logits = model(X_batch)
+            probs = torch.sigmoid(logits).cpu().numpy()
+            all_probs.extend(probs)
+            all_labels.extend(y_batch.numpy())
+
+    return np.array(all_probs), np.array(all_labels)
+
+
+def safe_roc_auc(labels, probs):
+    if len(np.unique(labels)) < 2:
+        return np.nan
+    return roc_auc_score(labels, probs)
+
+
+def evaluate_model(model, loader, threshold=0.50):
+    probs, labels = predict_proba(model, loader)
+    preds = (probs >= threshold).astype(int)
+
+    return {
+        "accuracy": accuracy_score(labels, preds),
+        "precision": precision_score(labels, preds, zero_division=0),
+        "recall": recall_score(labels, preds, zero_division=0),
+        "f1": f1_score(labels, preds, zero_division=0),
+        "roc_auc": safe_roc_auc(labels, probs),
+        "confusion_matrix": confusion_matrix(labels, preds)
+    }, probs, labels, preds
+
+
+def find_best_threshold(y_true, y_probs):
+    thresholds = np.arange(0.10, 0.91, 0.01)
+    best_threshold, best_f1 = 0.50, -1
+
+    for threshold in thresholds:
+        preds = (y_probs >= threshold).astype(int)
+        score = f1_score(y_true, preds, zero_division=0)
+        if score > best_f1:
+            best_f1 = score
+            best_threshold = threshold
+
+    return best_threshold, best_f1
+
+
+def train_model(model, model_name, epochs=40, lr=1e-3, patience=8):
+    model = model.to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+
+    best_val_score = -1
+    best_state = None
+    patience_counter = 0
+    history = {"train_loss": [], "val_auc": [], "val_f1": []}
+
+    print(f"\nTraining {model_name}...")
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        running_loss = 0.0
+
+        for X_batch, y_batch in train_loader:
+            X_batch = X_batch.to(device)
+            y_batch = y_batch.to(device)
+
+            optimizer.zero_grad()
+            logits = model(X_batch)
+            loss = criterion(logits, y_batch)
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+
+            running_loss += loss.item() * X_batch.size(0)
+
+        train_loss = running_loss / len(train_loader.dataset)
+        val_results, _, _, _ = evaluate_model(model, val_loader, threshold=0.50)
+        val_auc = val_results["roc_auc"]
+        val_f1 = val_results["f1"]
+        current_score = val_auc if not np.isnan(val_auc) else val_f1
+
+        history["train_loss"].append(train_loss)
+        history["val_auc"].append(val_auc)
+        history["val_f1"].append(val_f1)
+
+        if current_score > best_val_score:
+            best_val_score = current_score
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            patience_counter = 0
+        else:
+            patience_counter += 1
+
+        if epoch == 1 or epoch % 5 == 0:
+            print(f"Epoch {epoch:03d} | Train Loss: {train_loss:.4f} | Val AUC: {val_auc:.4f} | Val F1: {val_f1:.4f}")
+
+        if patience_counter >= patience:
+            print(f"Early stopping at epoch {epoch}.")
+            break
+
+    model.load_state_dict(best_state)
+    return model, history
+
+# 10. Train Models
+
+input_dim = X_train.shape[-1]
+models = {
+    "MLP Baseline": MLPBaseline(seq_len=SEQ_LEN, input_dim=input_dim),
+    "LSTM": LSTMClassifier(input_dim=input_dim),
+    "Transformer Encoder": TransformerClassifier(input_dim=input_dim, seq_len=SEQ_LEN)
+}
+
+trained_models = {}
+histories = {}
+
+for name, model in models.items():
+    lr = 5e-4 if name == "Transformer Encoder" else 1e-3
+    trained_model, history = train_model(model, name, epochs=40, lr=lr, patience=8)
+    trained_models[name] = trained_model
+    histories[name] = history
+
+# 11. Final Evaluation
+
+summary_rows = []
+
+for name, model in trained_models.items():
+    val_probs, val_labels = predict_proba(model, val_loader)
+    best_threshold, best_val_f1 = find_best_threshold(val_labels, val_probs)
+
+    test_results, test_probs, test_labels, test_preds = evaluate_model(model, test_loader, threshold=best_threshold)
+
+    summary_rows.append({
+        "model": name,
+        "best_threshold": best_threshold,
+        "accuracy": test_results["accuracy"],
+        "precision": test_results["precision"],
+        "recall": test_results["recall"],
+        "f1": test_results["f1"],
+        "roc_auc": test_results["roc_auc"]
+    })
+
+    print("\n" + "=" * 70)
+    print(name)
+    print("Best validation threshold:", round(best_threshold, 2))
+    print({k: round(v, 4) if isinstance(v, float) else v for k, v in test_results.items() if k != "confusion_matrix"})
+    print("\nConfusion matrix:")
+    print(test_results["confusion_matrix"])
+    print("\nClassification report:")
+    print(classification_report(test_labels, test_preds, target_names=["No Rain", "Rain"], zero_division=0))
+
+results_df = pd.DataFrame(summary_rows).sort_values("f1", ascending=False)
+display(results_df)
+
+# 12. Visualizations
+
+plt.figure(figsize=(10, 6))
+for name, history in histories.items():
+    plt.plot(history["train_loss"], label=name)
+plt.title("Training Loss by Model")
+plt.xlabel("Epoch")
+plt.ylabel("BCE Loss")
+plt.legend()
+plt.grid(True)
+plt.show()
+
+plt.figure(figsize=(10, 6))
+for name, history in histories.items():
+    plt.plot(history["val_f1"], label=name)
+plt.title("Validation F1-score by Model")
+plt.xlabel("Epoch")
+plt.ylabel("F1-score")
+plt.legend()
+plt.grid(True)
+plt.show()
+
+metric_cols = ["accuracy", "precision", "recall", "f1", "roc_auc"]
+results_df.set_index("model")[metric_cols].plot(kind="bar", figsize=(12, 6))
+plt.title("Final Test Performance by Model")
+plt.ylabel("Score")
+plt.ylim(0, 1)
+plt.xticks(rotation=30, ha="right")
+plt.grid(axis="y")
+plt.show()
+
+best_model_name = results_df.iloc[0]["model"]
+best_model = trained_models[best_model_name]
+best_threshold = results_df.iloc[0]["best_threshold"]
+best_results, best_probs, best_labels, best_preds = evaluate_model(best_model, test_loader, threshold=best_threshold)
+
+disp = ConfusionMatrixDisplay(confusion_matrix=best_results["confusion_matrix"], display_labels=["No Rain", "Rain"])
+disp.plot(values_format="d")
+plt.title(f"Confusion Matrix: {best_model_name}")
+plt.show()
+
+# 13. Save Results
+
+results_df.to_csv("weather_model_comparison_results.csv", index=False)
+
+torch.save(
+    {
+        "model_name": best_model_name,
+        "model_state_dict": best_model.state_dict(),
+        "feature_cols": feature_cols,
+        "seq_len": SEQ_LEN,
+        "target_city": TARGET_CITY,
+        "best_threshold": float(best_threshold),
+        "scaler_mean": scaler.mean_,
+        "scaler_scale": scaler.scale_,
+    },
+    "best_weather_model.pt"
+)
+
+print("Saved results to weather_model_comparison_results.csv")
+print("Saved best model to best_weather_model.pt")
+print("Best model:", best_model_name)
